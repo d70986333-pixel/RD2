@@ -1,0 +1,306 @@
+name: AURA CODE PC
+
+on:
+  workflow_dispatch:
+    inputs:
+      modulo:
+        description: "Módulo a executar"
+        type: choice
+        required: true
+        default: "sistema"
+        options:
+          - sistema
+          - jogo
+          - desempenho
+          - armazenamento
+          - compatibilidade
+          - limpeza
+          - tudo
+      source_url:
+        description: "[Módulo jogo] URL HTTPS oficial do instalador/arquivo (fonte legítima)"
+        required: false
+        default: ""
+      expected_sha256:
+        description: "[Módulo jogo] Hash SHA-256 esperado (opcional, recomendado)"
+        required: false
+        default: ""
+      min_free_space_gb:
+        description: "[Módulo jogo] Espaço mínimo exigido em GB"
+        required: false
+        default: "15"
+      perfil:
+        description: "[Módulo desempenho] Perfil"
+        type: choice
+        required: false
+        default: "auto"
+        options:
+          - auto
+          - gaming
+          - performance
+          - lite
+      required_ram_gb:
+        description: "[Módulo compatibilidade] RAM mínima exigida (GB)"
+        required: false
+        default: "4"
+      required_cores:
+        description: "[Módulo compatibilidade] Núcleos mínimos exigidos"
+        required: false
+        default: "2"
+      required_disk_gb:
+        description: "[Módulo compatibilidade] Espaço em disco mínimo exigido (GB)"
+        required: false
+        default: "10"
+      required_directx:
+        description: "[Módulo compatibilidade] Versão mínima de DirectX exigida"
+        required: false
+        default: "DirectX 11"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aura-code-pc-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  aura:
+    name: AURA CODE PC — ${{ inputs.modulo }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout (necessário mesmo sem arquivos externos, para inicializar o workspace)
+        uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------
+      # SISTEMA — diagnóstico real de hardware/SO (roda sempre, pois outros
+      # módulos dependem dele: gaming, performance e compatibilidade usam
+      # o mesmo relatório gerado aqui)
+      # ------------------------------------------------------------------
+      - name: "Sistema: diagnóstico de hardware"
+        if: ${{ inputs.modulo == 'sistema' || inputs.modulo == 'jogo' || inputs.modulo == 'desempenho' || inputs.modulo == 'compatibilidade' || inputs.modulo == 'tudo' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path reports -Force | Out-Null
+
+          function Get-SafeCim {
+            param([string]$ClassName)
+            try { return Get-CimInstance -ClassName $ClassName -ErrorAction Stop }
+            catch { Write-Warning "Falha ao consultar $ClassName : $($_.Exception.Message)"; return $null }
+          }
+
+          $os  = Get-SafeCim -ClassName Win32_OperatingSystem
+          $cpu = Get-SafeCim -ClassName Win32_Processor
+          $gpus = Get-SafeCim -ClassName Win32_VideoController
+          $disks = Get-SafeCim -ClassName Win32_LogicalDisk | Where-Object { $_.DriveType -eq 3 }
+
+          $gpuList = @()
+          if ($gpus) {
+            foreach ($g in $gpus) {
+              $gpuList += [ordered]@{ Name = $g.Name; DriverVersion = $g.DriverVersion; AdapterRAM_MB = if ($g.AdapterRAM) { [math]::Round($g.AdapterRAM/1MB,2) } else { $null } }
+            }
+          } else {
+            $gpuList += [ordered]@{ Name = "Nenhuma GPU detectada via WMI"; DriverVersion = $null; AdapterRAM_MB = $null }
+          }
+          $hasDedicatedGpu = ($gpuList | Where-Object { $_.Name -match "NVIDIA|AMD|Radeon|GeForce" }) -ne $null
+
+          $dxVersion = "Desconhecido"
+          try {
+            $dxPath = "$env:TEMP\dxdiag_report.txt"
+            Start-Process -FilePath "dxdiag" -ArgumentList "/t `"$dxPath`"" -Wait -WindowStyle Hidden
+            if (Test-Path $dxPath) {
+              $line = Select-String -Path $dxPath -Pattern "DirectX Version" | Select-Object -First 1
+              if ($line) { $dxVersion = ($line.Line -split ":")[1].Trim() }
+            }
+          } catch { Write-Warning "dxdiag indisponível: $($_.Exception.Message)" }
+
+          $diskList = @()
+          foreach ($d in $disks) {
+            $diskList += [ordered]@{ Drive = $d.DeviceID; TotalGB = [math]::Round($d.Size/1GB,2); FreeGB = [math]::Round($d.FreeSpace/1GB,2) }
+          }
+
+          $report = [ordered]@{
+            GeneratedAtUTC  = (Get-Date).ToUniversalTime().ToString("o")
+            OperatingSystem = [ordered]@{ Caption = $os.Caption; Version = $os.Version; OSArchitecture = $os.OSArchitecture }
+            Processor       = [ordered]@{ Name = $cpu.Name; NumberOfCores = $cpu.NumberOfCores; NumberOfLogicalProcessors = $cpu.NumberOfLogicalProcessors }
+            Memory          = [ordered]@{ TotalGB = [math]::Round(($os.TotalVisibleMemorySize*1KB)/1GB,2); FreeGB = [math]::Round(($os.FreePhysicalMemory*1KB)/1GB,2) }
+            GPUs            = $gpuList
+            HasDedicatedGPU = $hasDedicatedGpu
+            DirectXVersion  = $dxVersion
+            Disks           = $diskList
+            Notes           = @("Runners windows-latest do GitHub Actions não possuem GPU dedicada; valores acima são reais, nunca inventados.")
+          }
+          $report | ConvertTo-Json -Depth 6 | Out-File reports/hardware-report.json -Encoding utf8
+
+          "### AURA CODE PC — Sistema`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          "- **SO:** $($os.Caption)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- **CPU:** $($cpu.Name) ($($cpu.NumberOfCores) núcleos)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- **RAM:** $($report.Memory.TotalGB) GB total / $($report.Memory.FreeGB) GB livre" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- **GPU:** $(($gpuList | ForEach-Object {$_.Name}) -join ', ') (dedicada: $hasDedicatedGpu)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- **DirectX:** $dxVersion" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      # ------------------------------------------------------------------
+      # ARMAZENAMENTO — verificação de espaço e relatório
+      # ------------------------------------------------------------------
+      - name: "Armazenamento: verificação de espaço"
+        if: ${{ inputs.modulo == 'armazenamento' || inputs.modulo == 'tudo' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path reports -Force | Out-Null
+          $disks = Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -eq 3 }
+          $result = @()
+          foreach ($d in $disks) {
+            $result += [ordered]@{ Drive = $d.DeviceID; TotalGB = [math]::Round($d.Size/1GB,2); FreeGB = [math]::Round($d.FreeSpace/1GB,2) }
+          }
+          $report = [ordered]@{
+            GeneratedAtUTC = (Get-Date).ToUniversalTime().ToString("o")
+            Disks = $result
+            Note  = "Armazenamento do runner é TEMPORÁRIO (apagado ao fim do job). Persistência real só via GitHub Artifacts/Cache/repositório."
+          }
+          $report | ConvertTo-Json -Depth 5 | Out-File reports/storage-report.json -Encoding utf8
+          $result | Format-Table -AutoSize
+          $c = $result | Where-Object { $_.Drive -eq "C:" }
+          if ($c.FreeGB -lt 5) { Write-Warning "Espaço livre crítico (< 5 GB)." }
+
+      # ------------------------------------------------------------------
+      # COMPATIBILIDADE — compara requisitos mínimos com hardware real
+      # ------------------------------------------------------------------
+      - name: "Compatibilidade: verificação de requisitos"
+        if: ${{ inputs.modulo == 'compatibilidade' || inputs.modulo == 'tudo' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $hw = Get-Content reports/hardware-report.json -Raw | ConvertFrom-Json
+          $freeGB = ($hw.Disks | Where-Object { $_.Drive -eq "C:" } | Select-Object -First 1).FreeGB
+
+          $reqRam  = [double]"${{ inputs.required_ram_gb }}"
+          $reqCore = [int]"${{ inputs.required_cores }}"
+          $reqDisk = [double]"${{ inputs.required_disk_gb }}"
+          $reqDx   = "${{ inputs.required_directx }}"
+
+          function Get-DxNumber($s) { if ($s -match "(\d+)") { return [int]$matches[1] } ; return 0 }
+
+          $ramOk  = $hw.Memory.TotalGB -ge $reqRam
+          $cpuOk  = $hw.Processor.NumberOfCores -ge $reqCore
+          $diskOk = $freeGB -ge $reqDisk
+          $dxOk   = (Get-DxNumber $hw.DirectXVersion) -ge (Get-DxNumber $reqDx)
+          $compatible = $ramOk -and $cpuOk -and $diskOk -and $dxOk
+
+          $report = [ordered]@{
+            GeneratedAtUTC = (Get-Date).ToUniversalTime().ToString("o")
+            Requirements = [ordered]@{ RamGB = $reqRam; Cores = $reqCore; DiskGB = $reqDisk; DirectX = $reqDx }
+            Detected = [ordered]@{ RamGB = $hw.Memory.TotalGB; Cores = $hw.Processor.NumberOfCores; FreeDiskGB = $freeGB; DirectX = $hw.DirectXVersion; HasDedicatedGPU = $hw.HasDedicatedGPU }
+            Checks = [ordered]@{ RAM = $ramOk; CPU = $cpuOk; Disk = $diskOk; DirectX = $dxOk }
+            Compatible = $compatible
+          }
+          $report | ConvertTo-Json -Depth 6 | Out-File reports/compatibility-report.json -Encoding utf8
+          if ($compatible) { Write-Host "COMPATÍVEL" } else { Write-Host "NÃO COMPATÍVEL — ver relatório" }
+          $report | ConvertTo-Json -Depth 6
+
+      # ------------------------------------------------------------------
+      # JOGO — download de fonte HTTPS oficial, verificação e extração
+      # ------------------------------------------------------------------
+      - name: "Jogo: gerenciamento de instalação"
+        if: ${{ (inputs.modulo == 'jogo' || inputs.modulo == 'tudo') && inputs.source_url != '' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $minFree = [double]"${{ inputs.min_free_space_gb }}"
+          $url = "${{ inputs.source_url }}"
+          $expectedHash = "${{ inputs.expected_sha256 }}"
+
+          if ($url -notmatch "^https://") { throw "Somente URLs HTTPS são aceitas (fonte oficial)." }
+
+          $disk = Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DeviceID -eq "C:" }
+          $freeGB = [math]::Round($disk.FreeSpace/1GB,2)
+          $report = [ordered]@{ GeneratedAtUTC=(Get-Date).ToUniversalTime().ToString("o"); FreeSpaceGB=$freeGB; RequiredSpaceGB=$minFree; Source=$url; Downloaded=$false; IntegrityVerified=$false; Extracted=$false; Status="pendente" }
+
+          if ($freeGB -lt $minFree) {
+            $report.Status = "abortado-sem-espaco"
+            $report | ConvertTo-Json -Depth 5 | Out-File reports/gaming-report.json -Encoding utf8
+            throw "Espaço insuficiente ($freeGB GB livres, $minFree GB exigidos). Abortando sem simular sucesso."
+          }
+
+          New-Item -ItemType Directory -Path work -Force | Out-Null
+          $fileName = Split-Path -Path $url -Leaf
+          $dest = Join-Path "work" $fileName
+          Write-Host "Baixando de fonte oficial: $url"
+          Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
+          $report.Downloaded = $true
+
+          if ($expectedHash) {
+            $hash = (Get-FileHash -Path $dest -Algorithm SHA256).Hash
+            if ($hash.ToUpper() -ne $expectedHash.ToUpper()) {
+              $report.Status = "falha-integridade"
+              $report | ConvertTo-Json -Depth 5 | Out-File reports/gaming-report.json -Encoding utf8
+              throw "Hash SHA-256 não confere. Instalação interrompida por segurança."
+            }
+            $report.IntegrityVerified = $true
+          }
+
+          if ($dest -match "\.zip$") {
+            Expand-Archive -Path $dest -DestinationPath "work/_extract" -Force
+            $report.Extracted = $true
+          }
+
+          $report.Status = "concluido"
+          New-Item -ItemType Directory -Path reports -Force | Out-Null
+          $report | ConvertTo-Json -Depth 5 | Out-File reports/gaming-report.json -Encoding utf8
+          $report | ConvertTo-Json -Depth 5
+
+      - name: "Jogo: aviso se nenhuma fonte foi informada"
+        if: ${{ (inputs.modulo == 'jogo' || inputs.modulo == 'tudo') && inputs.source_url == '' }}
+        shell: pwsh
+        run: Write-Warning "Nenhuma source_url foi informada; módulo 'jogo' pulado (apenas fontes HTTPS oficiais são aceitas)."
+
+      # ------------------------------------------------------------------
+      # DESEMPENHO — aplica perfil GAMING/PERFORMANCE/LITE
+      # ------------------------------------------------------------------
+      - name: "Desempenho: selecionar e aplicar perfil"
+        if: ${{ inputs.modulo == 'desempenho' || inputs.modulo == 'tudo' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $hw = Get-Content reports/hardware-report.json -Raw | ConvertFrom-Json
+          $perfil = "${{ inputs.perfil }}"
+          $freeGB = ($hw.Disks | Where-Object { $_.Drive -eq "C:" } | Select-Object -First 1).FreeGB
+
+          if ($perfil -eq "auto") {
+            if ($hw.Memory.TotalGB -ge 6 -and $hw.Processor.NumberOfCores -ge 2 -and $freeGB -ge 20) { $perfil = "gaming" }
+            elseif ($hw.Memory.TotalGB -ge 4 -and $hw.Processor.NumberOfCores -ge 2) { $perfil = "performance" }
+            else { $perfil = "lite" }
+          }
+
+          $priority = @{ gaming = "High"; performance = "AboveNormal"; lite = "Normal" }[$perfil]
+          try { (Get-Process -Id $PID).PriorityClass = $priority } catch { Write-Warning "Não foi possível ajustar prioridade: $($_.Exception.Message)" }
+
+          $report = [ordered]@{ GeneratedAtUTC=(Get-Date).ToUniversalTime().ToString("o"); SelectedProfile=$perfil; ProcessPriority=$priority; Note="Ajuste aplicado somente ao processo do job atual; nenhuma alteração persistente ou arriscada." }
+          $report | ConvertTo-Json -Depth 4 | Out-File reports/performance-report.json -Encoding utf8
+          Write-Host "Perfil aplicado: $perfil ($priority)"
+
+      # ------------------------------------------------------------------
+      # LIMPEZA — remove apenas temporários gerados pelo próprio projeto
+      # ------------------------------------------------------------------
+      - name: "Limpeza: remover temporários do projeto"
+        if: ${{ inputs.modulo == 'limpeza' || inputs.modulo == 'tudo' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($t in @("work\_extract", "work\_downloads")) {
+            if (Test-Path $t) { Remove-Item -Path $t -Recurse -Force; Write-Host "Removido: $t" }
+          }
+          Write-Host "Limpeza concluída (somente artefatos temporários do projeto)."
+
+      # ------------------------------------------------------------------
+      # Upload de tudo que foi gerado neste run
+      # ------------------------------------------------------------------
+      - name: Upload dos relatórios
+        if: always() && hashFiles('reports/**') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: aura-code-pc-reports-${{ inputs.modulo }}
+          path: reports/
+          retention-days: 14
+          if-no-files-found: ignore
